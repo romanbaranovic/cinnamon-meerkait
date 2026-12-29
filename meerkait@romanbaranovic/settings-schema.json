@@ -1,0 +1,35 @@
+{
+  "alerts": { "type": "header", "description": "Alerts" },
+  "notify-done": {
+    "type": "switch", "default": true,
+    "description": "Notify when work is finished"
+  },
+  "sound": {
+    "type": "switch", "default": true,
+    "description": "Play a sound"
+  },
+  "quiet-header": { "type": "header", "description": "Quiet hours" },
+  "quiet": {
+    "type": "switch", "default": false,
+    "description": "Use quiet hours"
+  },
+  "quiet-from": {
+    "type": "timechooser", "default": { "h": 22, "m": 0, "s": 0 },
+    "description": "From", "dependency": "quiet"
+  },
+  "quiet-to": {
+    "type": "timechooser", "default": { "h": 7, "m": 0, "s": 0 },
+    "description": "To", "dependency": "quiet"
+  },
+  "quiet-mode": {
+    "type": "combobox", "default": "sound",
+    "options": { "Sound": "sound", "Sound and notifications": "nothing" },
+    "description": "Switch off", "dependency": "quiet"
+  },
+  "list": { "type": "header", "description": "List" },
+  "show-limits": {
+    "type": "switch", "default": true,
+    "description": "Show usage limits"
+  },
+  "save": { "type": "button", "description": "Save", "callback": "onSave" }
+}

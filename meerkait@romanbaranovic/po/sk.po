@@ -1,0 +1,116 @@
+msgid ""
+msgstr "Content-Type: text/plain; charset=UTF-8\nLanguage: sk\n"
+
+msgid "%s needs you"
+msgstr "%s ťa potrebuje"
+
+msgid "%s stopped with an error"
+msgstr "%s skončil s chybou"
+
+msgid "%s is done"
+msgstr "%s skončil"
+
+msgid "Open"
+msgstr "Otvoriť"
+
+msgid "Waiting for you: %d"
+msgstr "Čaká na teba: %d"
+
+msgid "Done: %d"
+msgstr "Hotové: %d"
+
+msgid "Working: %d"
+msgstr "Pracuje: %d"
+
+msgid "Nobody is working"
+msgstr "Nikto nepracuje"
+
+msgid "now"
+msgstr "teraz"
+
+msgid "%d min"
+msgstr "%d min"
+
+msgid "%d h"
+msgstr "%d h"
+
+msgid "needs you"
+msgstr "čaká na teba"
+
+msgid "error"
+msgstr "chyba"
+
+msgid "done"
+msgstr "hotovo"
+
+msgid "working"
+msgstr "pracuje"
+
+msgid "resting"
+msgstr "oddychuje"
+
+msgid "No session is open"
+msgstr "Žiadna relácia nie je otvorená"
+
+msgid "Sound"
+msgstr "Zvuk"
+
+msgid "MeerkAIt settings saved"
+msgstr "Nastavenia MeerkAIt uložené"
+
+msgid "Sound is on."
+msgstr "Zvuk je zapnutý."
+
+msgid "Sound is off."
+msgstr "Zvuk je vypnutý."
+
+msgid "Alerts"
+msgstr "Upozornenia"
+
+msgid "Notify when work is finished"
+msgstr "Upozorniť, keď je práca hotová"
+
+msgid "Play a sound"
+msgstr "Prehrať zvuk"
+
+msgid "Save"
+msgstr "Uložiť"
+
+msgid "Shows which Claude Code, Antigravity and Codex sessions are working, finished or waiting for you"
+msgstr "Ukazuje, ktoré relácie Claude Code, Antigravity a Codexu pracujú, skončili alebo čakajú na teba"
+
+msgid "%d d"
+msgstr "%d d"
+
+msgid "Quiet hours until %s"
+msgstr "Tiché hodiny do %s"
+
+msgid "No notifications from %s to %s."
+msgstr "Od %s do %s bez oznámení."
+
+msgid "No sound from %s to %s."
+msgstr "Od %s do %s bez zvuku."
+
+msgid "Quiet hours"
+msgstr "Tiché hodiny"
+
+msgid "Use quiet hours"
+msgstr "Používať tiché hodiny"
+
+msgid "From"
+msgstr "Od"
+
+msgid "To"
+msgstr "Do"
+
+msgid "Switch off"
+msgstr "Vypnúť"
+
+msgid "Sound and notifications"
+msgstr "Zvuk aj oznámenia"
+
+msgid "List"
+msgstr "Zoznam"
+
+msgid "Show usage limits"
+msgstr "Zobraziť limity"

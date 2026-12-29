@@ -1,0 +1,387 @@
+#!/usr/bin/python3 -I
+"""Writes the state of a coding assistant session to a small file for the MeerkAIt applet.
+
+  meerkait-hook                 hook of Claude Code
+  meerkait-hook codex           hook of Codex
+  meerkait-hook agy COMMAND...  status line of Antigravity: runs the original COMMAND and
+                               prints what it printed, the state is read along the way
+  meerkait-hook claude-status COMMAND...
+                               status line of Claude Code, the usage limits are read along the way
+
+Nothing leaves the computer. The files live in $XDG_RUNTIME_DIR/meerkait (memory, only
+readable by the user) and disappear at logout. It never blocks the assistant: any
+error ends quietly with exit code 0.
+"""
+import fcntl
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+FOLDER = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "meerkait"
+BLOCKED = Path.home() / ".claude" / "hooks" / ".upozornene-pauzy"
+ASKING = {"permission_prompt", "elicitation_dialog", "elicitation_url_dialog",
+          "agent_needs_input", "quota_auto_resume_stale"}
+ANSWERED = {"elicitation_complete", "elicitation_response", "quota_auto_resume_fired"}
+HELPERS = {"subagent", "workflow", "teammate"}
+AGY_CONVERSATIONS = Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+
+
+def short(text, limit):
+    text = re.sub(r"[*_`#>|]+", "", str(text or ""))
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def parent(name):
+    """The nearest parent process of this name."""
+    pid = os.getppid()
+    for _ in range(8):
+        try:
+            if Path(f"/proc/{pid}/comm").read_text().strip() == name:
+                return pid
+            pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return 0
+
+
+def is_script(program, pid):
+    """One-off runs from scripts, such as "claude -p" or "codex exec", nobody waits for."""
+    if program == "claude":
+        return os.environ.get("CLAUDE_CODE_ENTRYPOINT", "cli") != "cli"
+    try:
+        arguments = Path(f"/proc/{pid}/cmdline").read_text().split("\0")[1:]
+    except OSError:
+        return False
+    return program == "codex" and bool({"exec", "e", "review"} & set(arguments[:3]))
+
+
+def generated_title(path):
+    """The last title Claude Code gave the conversation, from the end of the transcript."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 400_000))
+            lines = f.read().decode("utf-8", "ignore").splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        if '"aiTitle"' in line or '"customTitle"' in line:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            title = entry.get("customTitle") or entry.get("aiTitle")
+            if title:
+                return title
+    return ""
+
+
+def question(event):
+    data = event.get("tool_input") or {}
+    if event.get("tool_name") == "AskUserQuestion":
+        asked = data.get("questions") or [{}]
+        return asked[0].get("question", "")
+    return data.get("description") or data.get("command") or data.get("file_path") or event.get("tool_name")
+
+
+def change(event, old):
+    """Returns the new state, message and waiting agent, or None when nothing changes."""
+    name = event.get("hook_event_name")
+    agent = event.get("agent_id") or ""
+    if name == "SessionStart":
+        return None if event.get("source") == "compact" and old else ("idle", "", "")
+    if name == "UserPromptSubmit":
+        return "working", short(event.get("prompt"), 200), ""
+    if name == "PermissionRequest" or (name == "PreToolUse" and
+                                       event.get("tool_name") in ("AskUserQuestion", "ExitPlanMode")):
+        return "needs", short(question(event), 200), agent
+    if name == "Notification":
+        kind = event.get("notification_type")
+        if kind in ASKING and old.get("state") != "needs":
+            return "needs", short(event.get("message"), 200), agent
+        if kind in ANSWERED and old.get("state") == "needs":
+            return "working", "", ""
+        return None
+    if name in ("PostToolUse", "PostToolUseFailure"):
+        # Runs after every tool, but matters only when an answer was awaited
+        if old.get("state") == "needs" and old.get("agent", "") == agent:
+            return "working", "", ""
+        return None
+    if name == "Stop":
+        waiting = [t for t in event.get("background_tasks") or [] if t.get("type") in HELPERS]
+        text = short(event.get("last_assistant_message"), 200)
+        return ("working" if waiting else "done"), text, ""
+    if name == "StopFailure":
+        return "failed", short(event.get("last_assistant_message") or event.get("error"), 200), ""
+    if name == "Interrupt":
+        return "idle", "", ""
+    return None
+
+
+def record(program, pid, **more):
+    folder = more.get("cwd") or ""
+    return {"program": program, "pid": pid, "agent": "",
+            "project": "~" if folder == str(Path.home()) else os.path.basename(folder),
+            "window": int(os.environ.get("WINDOWID") or 0),
+            "surface": os.environ.get("GHOSTTY_SURFACE_ID") or "", **more}
+
+
+def save(path, data):
+    temporary = path.with_name(f".{path.name}.{os.getpid()}")
+    temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    temporary.replace(path)
+
+
+def load(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def handle(event, program="claude"):
+    session = re.sub(r"[^A-Za-z0-9-]", "", str(event.get("session_id") or ""))
+    pid = parent(program)
+    if not session or is_script(program, pid):
+        return
+    FOLDER.mkdir(mode=0o700, exist_ok=True)
+    path = FOLDER / f"{session}.json"
+    started = time.time()
+    with open(FOLDER / ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if event.get("hook_event_name") == "SessionEnd":
+            path.unlink(missing_ok=True)
+            return
+        old = load(path)
+        new = change(event, old)
+        if new is None:
+            return
+        state, message, agent = new
+        folder = old.get("cwd") or event.get("cwd") or ""
+        title = event.get("session_title") or generated_title(event.get("transcript_path") or "") \
+            or old.get("title") or (message if state == "working" else "")
+        save(path, record(program, pid, id=session, state=state, since=started, message=message,
+                          agent=agent, title=short(title, 80), cwd=folder))
+    if program == "claude" and event.get("hook_event_name") == "UserPromptSubmit":
+        undo_blocked(path, session, started)
+
+
+def undo_blocked(path, session, started):
+    """Another hook may stop the prompt after a long pause. Claude then does not work at all."""
+    time.sleep(1.5)
+    try:
+        if (BLOCKED / session).stat().st_mtime < started - 2:
+            return
+    except OSError:
+        return
+    with open(FOLDER / ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = load(path)
+        if data.get("state") == "working" and data.get("since") == started:
+            save(path, {**data, "state": "idle", "message": ""})
+
+
+def number(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def window_name(minutes):
+    return f"{minutes // 1440} d" if minutes >= 1440 else f"{minutes // 60} h"
+
+
+def claude_limits(data):
+    found = data.get("rate_limits") or {}
+    return [(name, number(found[key].get("used_percentage")), number(found[key].get("resets_at")))
+            for name, key in (("5 h", "five_hour"), ("7 d", "seven_day")) if isinstance(found.get(key), dict)]
+
+
+def codex_limits(path):
+    """Codex writes the limits to the transcript after every answer."""
+    with open(path, "rb") as f:
+        f.seek(0, 2)
+        f.seek(max(0, f.tell() - 200_000))
+        lines = f.read().decode("utf-8", "ignore").splitlines()
+    for line in reversed(lines):
+        if '"rate_limits"' in line:
+            found = (json.loads(line).get("payload") or {}).get("rate_limits") or {}
+            return [(window_name(w.get("window_minutes") or 0), number(w.get("used_percent")), number(w.get("resets_at")))
+                    for w in (found.get("primary"), found.get("secondary")) if w]
+    return []
+
+
+def agy_limits(data):
+    limits = []
+    for key, bucket in (data.get("quota") or {}).items():
+        left = number(bucket.get("remaining_fraction"))
+        if left is None or bucket.get("disabled"):
+            continue
+        group, _, window = key.rpartition("-")
+        # Models of other companies have their own limits, shown only when they are used
+        if group != "gemini" and left >= 1:
+            continue
+        name = {"5h": "5 h", "weekly": "7 d"}.get(window, window)
+        resets = bucket.get("reset_time")
+        limits.append((name if group == "gemini" else f"{name} ({group})", (1 - left) * 100,
+                       datetime.fromisoformat(resets.replace("Z", "+00:00")).timestamp() if resets else None))
+    return limits
+
+
+def save_limits(program, limits):
+    """More sessions report the same limits and some of them late, the newest state wins."""
+    if not limits:
+        return
+    folder = FOLDER / "limits"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = folder / f"{program}.json"
+    now = time.time()
+    with open(FOLDER / ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        old = {limit["name"]: limit for limit in load(path).get("limits", [])}
+        new = []
+        for name, used, resets in limits:
+            if used is None:
+                continue
+            before = old.get(name)
+            if before and before["resets"] and resets and before["resets"] > now:
+                if resets < before["resets"] - 600:
+                    used, resets = before["used"], before["resets"]
+                elif abs(resets - before["resets"]) <= 600:
+                    used = max(used, before["used"])
+            new.append({"name": name, "used": round(used, 1), "resets": resets})
+        if new and new != list(old.values()):
+            save(path, {"program": program, "limits": new})
+
+
+def agy_asks(conversation):
+    """Questions are not in the status line data, only in the list of conversations."""
+    try:
+        with sqlite3.connect(f"file:{AGY_CONVERSATIONS}?mode=ro", uri=True, timeout=0.2) as db:
+            row = db.execute("SELECT has_waiting_steps FROM conversation_summaries"
+                             " WHERE conversation_id = ?", (conversation,)).fetchone()
+        return bool(row and row[0])
+    except sqlite3.Error:
+        return False
+
+
+def agy_last(path):
+    """The last text of the assistant and the last tool it called."""
+    text, tool = "", {}
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 200_000))
+            lines = f.read().decode("utf-8", "ignore").splitlines()
+    except OSError:
+        return text, tool
+    for line in lines:
+        try:
+            step = json.loads(line)
+        except ValueError:
+            continue
+        if step.get("type") == "PLANNER_RESPONSE":
+            text = step.get("content") or text
+            tool = (step.get("tool_calls") or [{}])[-1]
+    return text, tool
+
+
+def agy_question(arguments):
+    """Values in the transcript are often JSON once more, written as text."""
+    values = {}
+    for name, value in arguments.items():
+        try:
+            values[name] = json.loads(value) if isinstance(value, str) else value
+        except ValueError:
+            values[name] = value
+    asked = values.get("questions") or values.get("Questions")
+    if isinstance(asked, list) and asked and isinstance(asked[0], dict):
+        return asked[0].get("question") or asked[0].get("Question")
+    return values.get("CommandLine") or values.get("question") or values.get("Question") \
+        or values.get("TargetFile") or values.get("AbsolutePath")
+
+
+def agy_state(data):
+    state = data.get("agent_state")
+    if data.get("tool_confirmation_pending"):
+        return "needs"
+    if state == "error":
+        return "failed"
+    if state == "tool_use" and agy_asks(data.get("conversation_id") or ""):
+        return "needs"
+    return "working" if state in ("working", "tool_use", "thinking") else "idle"
+
+
+def agy_update(data):
+    pid = parent("antigravity")
+    if not pid:
+        return
+    FOLDER.mkdir(mode=0o700, exist_ok=True)
+    # One window shows one conversation, so the process is the session
+    path = FOLDER / f"agy-{pid}.json"
+    with open(FOLDER / ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        old = load(path)
+        state = agy_state(data)
+        same = old.get("conversation") == data.get("conversation_id")
+        if state == "idle" and same and old.get("state") in ("working", "needs", "done"):
+            state = "done"
+        title = short(data.get("conversation_title"), 80)
+        if same and (old.get("state"), old.get("title")) == (state, title):
+            return
+        text, tool = agy_last(data.get("transcript_path") or "") if state in ("needs", "done") else ("", {})
+        if state == "needs":
+            text = agy_question(tool.get("args") or {}) or text
+        changed = state != old.get("state") or not same
+        save(path, record("antigravity", pid, id=f"agy-{pid}", conversation=data.get("conversation_id"),
+                          state=state, since=time.time() if changed else old["since"],
+                          message=short(text, 200), title=title, cwd=data.get("cwd") or ""))
+
+
+def status_line(command):
+    """Runs the original status line, its output goes straight to the program."""
+    raw = sys.stdin.buffer.read()
+    if command:
+        subprocess.run(command, input=raw, check=False)
+    return json.loads(raw)
+
+
+def agy(command):
+    data = status_line(command)
+    agy_update(data)
+    save_limits("antigravity", agy_limits(data))
+    if data.get("agent_state") == "tool_use" and not data.get("tool_confirmation_pending") and os.fork() == 0:
+        # A question reaches the list a moment later and the status line may not run again
+        quiet = os.open(os.devnull, os.O_RDWR)
+        for number in (0, 1, 2):
+            os.dup2(quiet, number)
+        time.sleep(1.5)
+        if agy_asks(data.get("conversation_id") or ""):
+            agy_update(data)
+        os._exit(0)
+
+
+def main():
+    try:
+        if sys.argv[1:2] == ["agy"]:
+            agy(sys.argv[2:])
+        elif sys.argv[1:2] == ["claude-status"]:
+            save_limits("claude", claude_limits(status_line(sys.argv[2:])))
+        elif sys.argv[1:2] == ["codex"]:
+            event = json.load(sys.stdin)
+            handle(event, "codex")
+            if event.get("hook_event_name") == "Stop" and event.get("transcript_path"):
+                save_limits("codex", codex_limits(event["transcript_path"]))
+        else:
+            handle(json.load(sys.stdin))
+    except Exception:
+        pass
+
+
+if __name__ == "__main__":
+    main()
