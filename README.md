@@ -65,6 +65,8 @@ A wrapped status line looks the same as before. MeerkAIt runs your command and r
 
 Inspired by [SupaYatta](https://supayatta.com) for the Mac. This is an independent project, not connected with its author, nor with Anthropic, Google or OpenAI.
 
+If MeerkAIt saves you a few clicks, you can [buy me a coffee](https://buymeacoffee.com/rombaran). ☕
+
 ## License
 
 [MIT](LICENSE)
